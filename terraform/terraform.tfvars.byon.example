@@ -15,3 +15,12 @@ deploy_test_law = false
 workspace_scopes = [
   "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-my-soc/providers/Microsoft.OperationalInsights/workspaces/law-my-sentinel",
 ]
+
+# Optional front door, all off by default (see the README's "Locking it down"):
+# inbound_allow_list = [{ name = "apim", ip_address = "20.0.0.1/32" }]
+# app_insights_id    = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-my-monitoring/providers/Microsoft.Insights/components/appi-my-shared"
+# entra_authentication = {
+#   client_id                      = "00000000-0000-0000-0000-000000000000"
+#   tenant_id                      = "00000000-0000-0000-0000-000000000000"
+#   allowed_client_application_ids = ["00000000-0000-0000-0000-000000000000"]
+# }

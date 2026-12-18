@@ -8,31 +8,71 @@
 #   Standalone (default): deploy_test_law = true seeds a small Log Analytics workspace, so the
 #   run_kql tool has something real to answer the moment the deploy lands.
 #   Bring your own workspaces: deploy_test_law = false, workspace_scopes = the ARM resource IDs
-#   of the Log Analytics workspaces your agents may query. The server's identity is granted Log
-#   Analytics Reader on exactly those, and their workspace GUIDs become the tool's allow-list.
+#   of the Log Analytics workspaces your agents may query, in any subscription. The server's
+#   identity is granted Log Analytics Reader on exactly those, and their workspace GUIDs become
+#   the tool's allow-list.
+#
+# Front door, all off by default so nothing new is billed and existing callers keep working:
+# inbound_allow_list (App Service access restrictions), entra_authentication (built-in MCP server
+# authorisation in place of the mcp_extension key) and app_insights_id (tool calls logged to an
+# Application Insights you already have).
 locals {
   location  = lookup(var.regions, var.loc, "uksouth")
   rg_name   = "rg-${var.short}-${var.loc}-${var.env}-mcp-001"
   func_name = "func-${var.short}-${var.loc}-${var.env}-mcp-001"
   law_name  = "law-${var.short}-${var.loc}-${var.env}-mcp-001"
 
-  # Both identities need the grant: the app carries a user-assigned identity for host storage, but
-  # DefaultAzureCredential with no AZURE_CLIENT_ID authenticates as the system-assigned one, so
-  # granting only one of them leaves the tool 403ing depending on the credential chain. The list
-  # stays statically sized (no compact/distinct): its length feeds for_each keys downstream, and
-  # on a fresh apply the ids are unknown, so a dynamic length fails the plan. The flex module
-  # attaches both identity kinds by default, so both entries are always real.
-  function_principal_ids = [
-    module.flex_function_app.identity_principal_ids[local.func_name].system_assigned,
-    module.flex_function_app.identity_principal_ids[local.func_name].user_assigned,
-  ]
+  # Bring-your-own workspaces keyed by lower-cased resource id: reordering workspace_scopes changes
+  # nothing, and only a workspace actually added or removed touches its grant.
+  byon_workspaces = { for id in var.workspace_scopes : lower(id) => id }
 
   # The tool-facing allow-list: workspace GUIDs (customer ids), one per workspace the identity is
   # granted on. Values are apply-time-known, which is fine; only for_each keys must be plan-known.
   allowed_workspace_guids = concat(
     var.deploy_test_law ? [module.log_analytics[0].workspace_guids[local.law_name]] : [],
-    data.azurerm_log_analytics_workspace.byon[*].workspace_id,
+    [for key in sort(keys(local.byon_workspaces)) : data.azapi_resource.byon_workspace[key].output.properties.customerId],
   )
+
+  app_insights_connection_string = var.app_insights_id == null ? null : coalesce(
+    var.app_insights_connection_string,
+    try(data.azapi_resource.app_insights[0].output.properties.ConnectionString, null),
+  )
+
+  # Access restrictions on the main site (the MCP endpoint). Everything not listed is denied once
+  # the list is non-empty; an empty list leaves the platform default (allow all) untouched.
+  ip_restrictions = [
+    for index, rule in var.inbound_allow_list : {
+      action      = "Allow"
+      name        = rule.name
+      priority    = 100 + index
+      ip_address  = rule.ip_address
+      service_tag = rule.service_tag
+    }
+  ]
+
+  # Built-in MCP server authorisation (App Service authentication with Entra ID). The protected
+  # resource metadata tells MCP clients which scopes to ask for, and the MCP extension's webhook
+  # level drops to Anonymous (a host.json override by app setting) so the token, not the system
+  # key, is what gets a caller in.
+  entra_app_settings = var.entra_authentication == null ? {} : {
+    WEBSITE_AUTH_PRM_DEFAULT_WITH_SCOPES                                      = join(",", coalesce(var.entra_authentication.scopes, ["api://${var.entra_authentication.client_id}/user_impersonation"]))
+    AzureFunctionsJobHost__extensions__mcp__system__webhookAuthorizationLevel = "Anonymous"
+  }
+
+  auth_settings_v2 = var.entra_authentication == null ? null : {
+    auth_enabled           = true
+    require_authentication = true
+    require_https          = true
+    unauthenticated_action = "Return401"
+    default_provider       = "azureactivedirectory"
+
+    active_directory_v2 = {
+      client_id            = var.entra_authentication.client_id
+      tenant_auth_endpoint = "https://login.microsoftonline.com/${var.entra_authentication.tenant_id}/v2.0"
+      allowed_audiences    = coalesce(var.entra_authentication.allowed_audiences, ["api://${var.entra_authentication.client_id}"])
+      allowed_applications = length(var.entra_authentication.allowed_client_application_ids) > 0 ? var.entra_authentication.allowed_client_application_ids : null
+    }
+  }
 }
 
 module "tags" {
@@ -46,7 +86,7 @@ module "tags" {
 
 module "rg" {
   source  = "libre-devops/rg/azurerm"
-  version = "~> 4.0"
+  version = "~> 5.0"
 
   resource_groups = [{ name = local.rg_name, location = local.location, tags = module.tags.tags }]
 }
@@ -57,7 +97,7 @@ module "log_analytics" {
   count = var.deploy_test_law ? 1 : 0
 
   source  = "libre-devops/log-analytics-workspace/azurerm"
-  version = "~> 4.0"
+  version = "~> 5.0"
 
   resource_group_id = module.rg.ids[local.rg_name]
   location          = local.location
@@ -68,18 +108,29 @@ module "log_analytics" {
   }
 }
 
-# Bring-your-own workspaces are read back to translate ARM resource IDs (what the caller has, and
-# what the role grants need) into workspace GUIDs (what the query API and the allow-list need).
-data "azurerm_log_analytics_workspace" "byon" {
-  count = length(var.workspace_scopes)
+# Bring-your-own workspaces are read back by full resource id, so a workspace in another
+# subscription works: the ARM resource id is what the caller has and what the grants need, the
+# workspace GUID is what the query API and the allow-list need.
+data "azapi_resource" "byon_workspace" {
+  for_each = local.byon_workspaces
 
-  name                = provider::azurerm::parse_resource_id(var.workspace_scopes[count.index]).resource_name
-  resource_group_name = provider::azurerm::parse_resource_id(var.workspace_scopes[count.index]).resource_group_name
+  type                   = "Microsoft.OperationalInsights/workspaces@${var.workspace_api_version}"
+  resource_id            = each.value
+  response_export_values = ["properties.customerId"]
+}
+
+# Read only when the caller gives an Application Insights id without its connection string.
+data "azapi_resource" "app_insights" {
+  count = var.app_insights_id != null && var.app_insights_connection_string == null ? 1 : 0
+
+  type                   = "Microsoft.Insights/components@${var.app_insights_api_version}"
+  resource_id            = var.app_insights_id
+  response_export_values = ["properties.ConnectionString"]
 }
 
 module "flex_function_app" {
   source  = "libre-devops/flex-consumption-function-app/azurerm"
-  version = "~> 4.0"
+  version = "~> 5.0"
 
   resource_group_id = module.rg.ids[local.rg_name]
   location          = local.location
@@ -90,39 +141,83 @@ module "flex_function_app" {
       runtime_name    = "python"
       runtime_version = var.python_version
 
+      # Wired only when the caller passes an existing Application Insights; the module then grants
+      # the app's identity Monitoring Metrics Publisher on it for Entra ID ingestion.
+      app_insights_connection_string       = local.app_insights_connection_string
+      app_insights_id                      = var.app_insights_id
+      grant_app_insights_metrics_publisher = var.app_insights_id != null
+
       # The run_kql tool refuses any workspace not on this list, before RBAC even gets a say.
-      app_settings = {
-        ALLOWED_WORKSPACE_IDS = join(",", local.allowed_workspace_guids)
+      app_settings = merge(
+        {
+          ALLOWED_WORKSPACE_IDS          = join(",", local.allowed_workspace_guids)
+          RUN_KQL_SERVER_TIMEOUT_SECONDS = tostring(var.query_timeout_seconds)
+        },
+        local.entra_app_settings,
+      )
+
+      site_config = {
+        ip_restriction_default_action = length(var.inbound_allow_list) > 0 ? "Deny" : null
+        ip_restrictions               = local.ip_restrictions
       }
+
+      auth_settings_v2 = local.auth_settings_v2
     }
   }
 }
 
-# Log Analytics Reader is exactly what run_kql needs, nothing more. The standalone path grants it
-# on the test workspace; the bring-your-own path grants it on each workspace in
-# var.workspace_scopes. Keys index into the caller's literal list, so they stay plan-known.
+# Log Analytics Reader is exactly what run_kql needs, nothing more, and only the user-assigned
+# identity gets it: run_kql authenticates as that identity (its client id is the host storage
+# setting the flex module writes; see src/lib/kql.py), so the system-assigned identity holds no
+# grant. The standalone path grants it on the test workspace; the bring-your-own path on each
+# workspace in var.workspace_scopes, keyed by lower-cased resource id so the keys stay plan-known
+# and independent of list order.
 module "role_assignment" {
   source  = "libre-devops/role-assignment/azurerm"
-  version = "~> 4.1"
+  version = "~> 5.0"
 
   role_assignments = merge(
     var.deploy_test_law ? {
-      test-law-reader = {
+      test-law-reader-uai = {
         scope                            = module.log_analytics[0].workspace_ids[local.law_name]
-        principal_ids                    = local.function_principal_ids
+        principal_ids                    = [module.flex_function_app.identity_principal_ids[local.func_name].user_assigned]
         role_names                       = ["Log Analytics Reader"]
         principal_type                   = "ServicePrincipal"
         skip_service_principal_aad_check = true
       }
     } : {},
     {
-      for idx, scope in var.workspace_scopes : "byon-law-reader-${idx}" => {
+      for key, scope in local.byon_workspaces : "byon-law-reader-${key}" => {
         scope                            = scope
-        principal_ids                    = local.function_principal_ids
+        principal_ids                    = [module.flex_function_app.identity_principal_ids[local.func_name].user_assigned]
         role_names                       = ["Log Analytics Reader"]
         principal_type                   = "ServicePrincipal"
         skip_service_principal_aad_check = true
       }
     }
   )
+}
+
+# Earlier releases granted the test workspace to both identities under the label test-law-reader
+# (system-assigned at p0, user-assigned at p1). Keep the user-assigned grant rather than recreate
+# it; the system-assigned one is destroyed. Bring-your-own grants were keyed by list position, which
+# a static moved block cannot follow, so the README gives the terraform state mv for them.
+moved {
+  from = module.role_assignment.azurerm_role_assignment.this["test-law-reader|r0|p1"]
+  to   = module.role_assignment.azurerm_role_assignment.this["test-law-reader-uai|r0|p0"]
+}
+
+# Opt-in: the mcp_extension system key, for storing in an API Management named value that a
+# passthrough MCP server's policy sends as x-functions-key. listKeys runs at apply, never at plan,
+# and the key then lives in the state as a sensitive value. The key only exists once the host has
+# started with the MCP extension, so turn this on after the first `just deploy`; to pick up a
+# rotated key, run: terraform apply -replace='azapi_resource_action.mcp_extension_key[0]'
+resource "azapi_resource_action" "mcp_extension_key" {
+  count = var.output_mcp_extension_key ? 1 : 0
+
+  type                             = "Microsoft.Web/sites/host@${var.function_host_api_version}"
+  resource_id                      = "${module.flex_function_app.function_app_ids[local.func_name]}/host/default"
+  action                           = "listKeys"
+  method                           = "POST"
+  sensitive_response_export_values = ["systemKeys.mcp_extension"]
 }

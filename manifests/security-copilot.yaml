@@ -2,17 +2,17 @@
 # Upload via Security Copilot > Manage plugins > Custom > Add plugin > Security Copilot plugin.
 #
 # PREREQUISITE: Security Copilot's manifest can only express OAuth or Entra delegated auth; there
-# is no way to send the x-functions-key header this deployment uses by default. Registering this
-# server therefore requires the built-in Entra authorization milestone first: App Service
-# authentication (authsettingsV2) on the function app, an Entra app registration exposing a
-# user_impersonation scope, and host.json system.webhookAuthorizationLevel set to Anonymous so
-# the key requirement drops away in favour of identity. Until that lands, this file is the
-# documented target shape, and any MCP client that CAN send headers (VS Code, Claude, the smoke)
-# works today with the key.
+# is no way to send the x-functions-key header a default deployment uses. Deploy with the
+# entra_authentication input set first: it turns on App Service authentication (authsettingsV2)
+# against your Entra app registration, publishes the protected resource metadata scopes, and sets
+# the MCP extension's webhook authorisation level to Anonymous so the token replaces the key. The
+# app registration (with a user_impersonation scope) is yours to create. Any MCP client that CAN
+# send headers (VS Code, Claude, the smoke) works with the key on a default deployment.
 #
 # Fill in before upload:
-#   <functionapp>   the function app's default hostname (terraform output function_hostname)
-#   <app-id-uri>    the Entra app registration's identifier URI (api://...)
+#   <function_hostname>  terraform output function_hostname (it already includes .azurewebsites.net)
+#   <app-id-uri>         the app registration's Application ID URI, scheme included, for example
+#                        api://00000000-0000-0000-0000-000000000000
 
 Descriptor:
   Name: LibreDevOpsAzureToolsMcp
@@ -28,9 +28,9 @@ Descriptor:
 SkillGroups:
   - Format: MCP
     Settings:
-      Endpoint: https://<functionapp>.azurewebsites.net/runtime/webhooks/mcp
+      Endpoint: https://<function_hostname>/runtime/webhooks/mcp
       UseStreamableHttp: true
       UsePluginAuth: false
-      TokenScope: api://<app-id-uri>/user_impersonation
+      TokenScope: <app-id-uri>/user_impersonation
       TimeoutInSeconds: 120
       AllowedTools: run_kql

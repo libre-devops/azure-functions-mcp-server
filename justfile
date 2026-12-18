@@ -14,7 +14,8 @@ set tempdir := '/tmp'
 default:
     @just --list
 
-# Run the unit tests (the pure CIDR logic and the tool-discovery mechanism)
+# Run the unit tests (the KQL guardrails, the tool body against a fake client, and the
+# tool-discovery mechanism)
 test:
     python3 -m pytest tests -q
 
@@ -66,12 +67,14 @@ destroy *args:
 scan:
     trivy config --ignorefile .trivyignore.yaml --severity CRITICAL,HIGH --exit-code 1 .
 
-# Everything CI runs: unit tests, then terraform fmt, validate, and the trivy gate
+# Everything CI runs: unit tests, then terraform fmt, validate, the plan-time Terraform tests, and
+# the trivy gate
 check:
     python3 -m pytest tests -q
     terraform -chdir=terraform fmt -check -recursive
     terraform -chdir=terraform init -backend=false -input=false > $null
     terraform -chdir=terraform validate
+    terraform -chdir=terraform test
     trivy config --ignorefile .trivyignore.yaml --severity CRITICAL,HIGH --exit-code 1 .
 
 # Print the MCP endpoint and the mcp_extension system key for wiring a client (VS Code, Claude,
@@ -119,7 +122,7 @@ smoke:
     Write-Host "tools/list -> $($tools -join ', ')"
     if ($tools -notcontains 'run_kql') { throw 'tool run_kql is missing from the server' }
     $refused = (Invoke-Mcp @{ jsonrpc = '2.0'; id = 3; method = 'tools/call'; params = @{ name = 'run_kql'; arguments = @{ workspace_id = '00000000-0000-0000-0000-000000000000'; query = 'print 1' } } }).result.content[0].text | ConvertFrom-Json
-    if (-not ($refused.error -like '*allow-list*')) { throw "a workspace off the allow-list must be refused, got: $($refused | ConvertTo-Json -Compress)" }
+    if (-not ($refused.isError -and $refused.error -like '*allow-list*')) { throw "a workspace off the allow-list must be refused, got: $($refused | ConvertTo-Json -Compress)" }
     Write-Host 'tools/call run_kql (unlisted workspace) -> refused by the allow-list'
     $query = terraform -chdir=terraform output -raw test_law_query
     if ($query -ne 'test law disabled') {
