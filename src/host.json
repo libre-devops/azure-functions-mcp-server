@@ -16,7 +16,7 @@
     "mcp": {
       "serverName": "LibreDevOpsAzureTools",
       "serverVersion": "2.0.0",
-      "instructions": "Scoped, read-only Azure estate tools for AI agents. run_kql executes a KQL query against an allow-listed Azure Log Analytics workspace the server's identity can read; results are capped, so ask precise questions (project the columns you need, summarize where you can)."
+      "instructions": "Scoped, read-only Azure estate tools for AI agents. run_kql executes a KQL query against an allow-listed Azure Log Analytics workspace the server's identity can read. A query stays in the workspace it names: workspace(), app(), resource(), adx(), arg(), cluster() and database() are refused. Results are capped at 100 rows, so ask precise questions (project the columns you need, summarize where you can)."
     }
   }
 }
